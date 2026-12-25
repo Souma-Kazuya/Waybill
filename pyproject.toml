@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "waybill"
+version = "0.1.0"
+description = "Deterministic pre-execution provenance and policy gate for tool-calling AI agents."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "pyyaml>=6.0.1",
+    "pydantic>=2.7.0",
+    "streamlit>=1.35.0",
+    "pandas>=2.2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+live = [
+    "google-genai>=1.0.0",
+]
+fuzzy = [
+    "rapidfuzz>=3.9.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

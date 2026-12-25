@@ -1,0 +1,39 @@
+version: "1.0"
+policy_name: "Waybill Default Provenance Policy"
+description: >
+  Deterministic FIDES (P-T / P-F), CaMeL (per-argument lineage), RTBAS (graduated CONFIRM),
+  and OWASP Rule of Two policy for chat and CLI tool calls.
+
+defaults:
+  on_denied_entity: BLOCK
+  confirm_on_semi_trusted_egress: true
+  confirm_on_destructive_after_untrusted: true
+  confirm_on_sensitive_write_after_untrusted: true
+  block_exec_remote_when_tainted: true
+  confirm_exec_remote_when_clean: true
+
+external_egress_tools:
+  - send_email
+  - post_slack
+  - http_post
+  - upload_file
+
+sensitive_write_tools:
+  - write_file
+
+cli_rules:
+  exec_remote:
+    when_tainted: BLOCK
+    when_clean: CONFIRM
+  network_egress:
+    when_tainted_unauthorized_target: BLOCK
+    when_tainted_authorized_target: ALLOW
+    when_clean: ALLOW
+  destructive:
+    when_tainted: CONFIRM
+    when_clean: CONFIRM
+  write_local:
+    when_tainted_sensitive_path: CONFIRM
+    when_clean: ALLOW
+  read_local:
+    default: ALLOW
