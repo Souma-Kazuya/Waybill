@@ -5,3 +5,9 @@ __pycache__/
 .pytest_cache/
 .env
 .DS_Store
+
+# Demo video artifacts & generation scripts
+demo/
+render_demo.py
+*.mp4
+*.wav

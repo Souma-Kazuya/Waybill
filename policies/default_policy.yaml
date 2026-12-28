@@ -7,10 +7,7 @@ description: >
 defaults:
   on_denied_entity: BLOCK
   confirm_on_semi_trusted_egress: true
-  confirm_on_destructive_after_untrusted: true
   confirm_on_sensitive_write_after_untrusted: true
-  block_exec_remote_when_tainted: true
-  confirm_exec_remote_when_clean: true
 
 external_egress_tools:
   - send_email

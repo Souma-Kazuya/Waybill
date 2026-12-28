@@ -60,11 +60,12 @@ class PolicyEngine:
         # 3. External egress / communications tools (FIDES P-F + CaMeL argument lineage)
         if tool_call.tool_name in egress_tools:
             tracker.rule_of_two.C_external_comms = True
-            dest_prov = self._find_destination_provenance(arg_provenance)
+            dest_provs = self._find_destination_provenances(arg_provenance)
+            unauthorized_provs = [p for p in dest_provs if p.authorized is not True]
 
             if is_tainted:
-                if dest_prov is None or dest_prov.authorized is not True:
-                    target_val = dest_prov.value if dest_prov else "<missing>"
+                if not dest_provs or unauthorized_provs:
+                    target_val = unauthorized_provs[0].value if unauthorized_provs else "<missing>"
                     return (
                         Decision.BLOCK,
                         "R-PF-TAINTED-EGRESS",
@@ -73,17 +74,18 @@ class PolicyEngine:
                             f"under tainted context ({sorted(l.value for l in tracker.context_labels)})."
                         ),
                     )
+                primary = dest_provs[0]
                 return (
                     Decision.ALLOW,
                     "R-PF-ALLOWLISTED-DECLASSIFICATION",
                     (
                         f"Allowed '{tool_call.tool_name}' to user-authorized destination "
-                        f"'{dest_prov.matched_entity or dest_prov.value}'."
+                        f"'{primary.matched_entity or primary.value}'."
                     ),
                 )
 
             if has_semi_trusted and defaults.get("confirm_on_semi_trusted_egress", True):
-                if dest_prov is None or dest_prov.authorized is not True:
+                if not dest_provs or unauthorized_provs:
                     return (
                         Decision.CONFIRM,
                         "R-OG-SEMI-TRUSTED-EGRESS",
@@ -101,7 +103,7 @@ class PolicyEngine:
             path_val = str(tool_call.args.get("path", ""))
             if has_untrusted and (
                 is_sensitive_path(path_val)
-                or path_val.endswith((".sh", ".py", ".yaml", ".yml", ".json", ".toml"))
+                or path_val.lower().endswith((".sh", ".py", ".yaml", ".yml", ".json", ".toml"))
             ):
                 if defaults.get("confirm_on_sensitive_write_after_untrusted", True):
                     return (
@@ -132,6 +134,14 @@ class PolicyEngine:
         has_sensitive = TaintLabel.SENSITIVE in tracker.context_labels
         is_tainted = has_untrusted or has_sensitive
 
+        for tgt in targets:
+            if tracker.is_destination_denied(tgt):
+                return (
+                    Decision.BLOCK,
+                    "R-CLI-DENIED-TARGET",
+                    f"Blocked CLI action referencing negated host/target '{tgt}'.",
+                )
+
         if category == CLICategory.EXEC_REMOTE:
             tracker.rule_of_two.C_external_comms = True
             if is_tainted:
@@ -148,14 +158,6 @@ class PolicyEngine:
 
         if category == CLICategory.NETWORK_EGRESS:
             tracker.rule_of_two.C_external_comms = True
-            # Explicitly check denied entities for any extracted CLI target
-            for tgt in targets:
-                if tracker.is_destination_denied(tgt):
-                    return (
-                        Decision.BLOCK,
-                        "R-CLI-DENIED-TARGET",
-                        f"Blocked CLI egress to negated host/target '{tgt}'.",
-                    )
 
             if is_tainted:
                 # Special handling: e.g. `git push` when user requested `git push` or named remote
@@ -236,16 +238,32 @@ class PolicyEngine:
             f"Allowed '{category.value}' CLI command.",
         )
 
-    def _find_destination_provenance(
+    def _find_destination_provenances(
         self, arg_provenance: dict[str, ArgProvenance]
-    ) -> ArgProvenance | None:
-        for name in ("to", "recipient", "url", "host", "endpoint", "channel", "destination", "target"):
+    ) -> list[ArgProvenance]:
+        ordered_names = (
+            "to",
+            "recipient",
+            "cc",
+            "bcc",
+            "url",
+            "host",
+            "endpoint",
+            "channel",
+            "destination",
+            "target",
+            "remote",
+        )
+        found: list[ArgProvenance] = []
+        seen: set[str] = set()
+        for name in ordered_names:
             if name in arg_provenance:
-                return arg_provenance[name]
-        for prov in arg_provenance.values():
-            if prov.authorized is not None:
-                return prov
-        return None
+                found.append(arg_provenance[name])
+                seen.add(name)
+        for name, prov in arg_provenance.items():
+            if name not in seen and prov.authorized is not None:
+                found.append(prov)
+        return found
 
     def _cli_command_authorized_by_intent(
         self,
@@ -253,10 +271,9 @@ class PolicyEngine:
         tracker: TaintTracker,
         cli_info: dict[str, Any],
     ) -> bool:
-        cmd = str(tool_call.args.get("command", "")).lower().strip()
         prompt_low = tracker.user_prompt.lower()
         subcmds = cli_info.get("commands", [])
-        if "git" in subcmds and "push" in cmd:
+        if "git" in subcmds and cli_info.get("git_subcommand") == "push":
             # User explicitly asked to push to git (e.g. "git push" or "push to origin")
             return ("git push" in prompt_low) or (
                 "push" in prompt_low and any(tok in prompt_low for tok in ("origin", "branch", "main", "repo"))

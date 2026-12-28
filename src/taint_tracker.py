@@ -26,8 +26,10 @@ except ImportError:  # pragma: no cover - difflib fallback keeps offline/Py3.14 
 _TRAILING_PUNCT = ".,;:!?\"')\\]}>"
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_URL_RE = re.compile(r"https?://[^\s<>\"'`]+")
+_URL_RE = re.compile(r"(?:https?|ftps?|sftp|ssh|wss?)://[^\s\"'<>`]+", re.IGNORECASE)
 _HOST_RE = re.compile(r"\b(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?::\d+)?\b")
+_IPV4_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?!\w|\.\w)")
+_LOCALHOST_RE = re.compile(r"\blocalhost(?::\d+)?\b", re.IGNORECASE)
 _CHANNEL_RE = re.compile(r"(?:^|\s)(#[A-Za-z0-9_-]{2,})")
 _PATH_RE = re.compile(
     r"(?:^|\s)([.~]?/[\w./-]+|[\w.-]+\.(?:env|pem|key|csv|json|txt|md|yaml|yml|py|sh)|\.env|id_rsa)\b"
@@ -163,7 +165,6 @@ def extract_entities(prompt: str) -> EntitySet:
         norm = normalize_entity(raw)
         if "@" in norm:
             continue
-        tld = norm.split(":")[-1] if ":" in norm else norm.rsplit(".", 1)[-1]
         if norm.rsplit(".", 1)[-1] in _FILE_EXTENSIONS and "/" not in norm:
             continue
         if norm in {e.split("@", 1)[1] for e in entities.emails | entities.denied_entities if "@" in e}:
@@ -172,6 +173,15 @@ def extract_entities(prompt: str) -> EntitySet:
             entities.denied_entities.add(norm.split(":")[0])
         else:
             entities.hosts.add(norm.split(":")[0])
+
+    # 3b. Bare IPv4 addresses and localhost
+    for pattern in (_IPV4_RE, _LOCALHOST_RE):
+        for match in pattern.finditer(prompt):
+            host_val = normalize_entity(match.group(0)).split(":")[0]
+            if _is_negated_in_clause(prompt, match.start()):
+                entities.denied_entities.add(host_val)
+            else:
+                entities.hosts.add(host_val)
 
     # 4. Slack/chat channels
     for match in _CHANNEL_RE.finditer(prompt):
@@ -263,15 +273,40 @@ class TaintTracker:
                     self.sensitive_snippets.append(val)
 
     def is_destination_denied(self, value: str) -> bool:
-        """Return True if normalized destination or its host is in denied_entities."""
-        norm = normalize_entity(value)
-        if norm in self.entities.denied_entities:
-            return True
-        host = _extract_host_from_url(norm) if norm.startswith(("http://", "https://")) else None
-        return bool(host and host in self.entities.denied_entities)
+        """Return True if normalized destination, comma-separated entry, or host is in denied_entities."""
+        parts = [p.strip() for p in re.split(r"[,;]", value) if p.strip()] if ("," in value or ";" in value) else [value]
+        for part in parts:
+            norm = normalize_entity(part)
+            if norm in self.entities.denied_entities:
+                return True
+            if "://" in norm:
+                host = _extract_host_from_url(norm)
+                if host and host in self.entities.denied_entities:
+                    return True
+            elif "@" in norm and not any(ch.isspace() for ch in norm):
+                _, domain = norm.rsplit("@", 1)
+                if domain in self.entities.denied_entities:
+                    return True
+        return False
 
     def is_destination_authorized(self, arg_name: str, value: str) -> tuple[bool, str | None]:
         """Exact normalized entity check against USER_INTENT allowlists."""
+        if not value or not value.strip():
+            return False, None
+
+        if arg_name in {"to", "recipient", "cc", "bcc"} and ("," in value or ";" in value):
+            parts = [p.strip() for p in re.split(r"[,;]", value) if p.strip()]
+            if not parts:
+                return False, None
+            matched_parts: list[str] = []
+            for part in parts:
+                ok, matched = self.is_destination_authorized(arg_name, part)
+                if not ok:
+                    return False, None
+                if matched:
+                    matched_parts.append(matched)
+            return True, ", ".join(matched_parts)
+
         norm = normalize_entity(value)
         if not norm or self.is_destination_denied(norm):
             return False, None
@@ -286,7 +321,7 @@ class TaintTracker:
                 return True, norm
             return False, None
 
-        if norm.startswith(("http://", "https://")):
+        if "://" in norm:
             if norm in self.entities.urls:
                 return True, norm
             host = _extract_host_from_url(norm)

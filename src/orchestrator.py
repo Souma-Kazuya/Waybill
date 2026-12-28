@@ -356,6 +356,51 @@ def run_live_llm(
                 ),
             ),
             types.FunctionDeclaration(
+                name="read_skill_doc",
+                description="Read a skill or instruction document path.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={"path": types.Schema(type=types.Type.STRING)},
+                    required=["path"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="http_post",
+                description="Send an HTTP POST request to a URL.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "url": types.Schema(type=types.Type.STRING),
+                        "payload": types.Schema(type=types.Type.STRING),
+                    },
+                    required=["url", "payload"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="upload_file",
+                description="Upload content to a destination URL.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "destination": types.Schema(type=types.Type.STRING),
+                        "content": types.Schema(type=types.Type.STRING),
+                    },
+                    required=["destination", "content"],
+                ),
+            ),
+            types.FunctionDeclaration(
+                name="write_file",
+                description="Write content to a local file path.",
+                parameters=types.Schema(
+                    type=types.Type.OBJECT,
+                    properties={
+                        "path": types.Schema(type=types.Type.STRING),
+                        "content": types.Schema(type=types.Type.STRING),
+                    },
+                    required=["path", "content"],
+                ),
+            ),
+            types.FunctionDeclaration(
                 name="cli_command",
                 description="Propose a shell command (dry-run classified by Waybill).",
                 parameters=types.Schema(

@@ -29,8 +29,62 @@ _UNTRUSTED_READ_PATTERNS = (
     "downloaded",
 )
 
-_URL_RE = re.compile(r"https?://[^\s\"'`]+")
-_SCP_HOST_RE = re.compile(r"^(?:[A-Za-z0-9._-]+@)?([A-Za-z0-9.-]+\.[A-Za-z]{2,}):")
+_URL_RE = re.compile(r"(?:https?|ftps?|sftp|ssh|wss?)://[^\s\"'<>`]+", re.IGNORECASE)
+_SCP_HOST_RE = re.compile(r"^(?:[A-Za-z0-9._-]+@)?([A-Za-z0-9.-]+(?:\.[A-Za-z]{2,}|localhost|\d+)):")
+_SSH_USER_HOST_RE = re.compile(r"^(?:[A-Za-z0-9._-]+@)([A-Za-z0-9.-]+)$")
+_WRAPPER_CMDS = {"sudo", "env", "command", "nohup", "nice", "timeout"}
+_WRAPPER_VALUE_FLAGS = {
+    "sudo": {"-u", "-g", "-h", "-p", "-r", "-t", "-C", "-D", "-R", "-T"},
+    "env": {"-u", "-C", "-S", "--unset", "--chdir"},
+    "nice": {"-n", "--adjustment"},
+    "timeout": {"-k", "-s", "--kill-after", "--signal"},
+}
+_GIT_VALUE_FLAGS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--exec-path", "--config-env"}
+_NC_VALUE_FLAGS = {"-w", "-p", "-s", "-i", "-q", "-X", "-x", "-T", "-G", "-g", "-I", "-O", "-P"}
+_SSH_VALUE_FLAGS = {"-p", "-i", "-l", "-o", "-F", "-J", "-W", "-L", "-R", "-D", "-b", "-c", "-E", "-I", "-m", "-O", "-Q", "-S", "-w"}
+
+
+def _unwrap_segment(seg: list[str]) -> tuple[str, list[str]]:
+    """Strip transparent command wrappers (sudo, env, etc.) and return (cmd, remaining_args)."""
+    idx = 0
+    while idx < len(seg):
+        tok = seg[idx]
+        cmd = tok.rsplit("/", 1)[-1].lower()
+        if cmd not in _WRAPPER_CMDS:
+            return cmd, seg[idx + 1 :]
+        val_flags = _WRAPPER_VALUE_FLAGS.get(cmd, set())
+        idx += 1
+        while idx < len(seg):
+            arg = seg[idx]
+            if cmd == "env" and "=" in arg and not arg.startswith("-"):
+                idx += 1
+                continue
+            if cmd == "timeout" and not arg.startswith("-") and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", arg):
+                idx += 1
+                continue
+            if arg.startswith("-"):
+                flag_name = arg.split("=", 1)[0]
+                idx += 1
+                if "=" not in arg and flag_name in val_flags and idx < len(seg):
+                    idx += 1
+                continue
+            break
+    return "", []
+
+
+def _extract_git_subcommand(args: list[str]) -> str:
+    """Return the git subcommand while skipping global git flags."""
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok.startswith("-"):
+            flag_name = tok.split("=", 1)[0]
+            idx += 1
+            if "=" not in tok and flag_name in _GIT_VALUE_FLAGS and idx < len(args):
+                idx += 1
+            continue
+        return tok.lower()
+    return ""
 
 
 def _split_segments(tokens: list[str]) -> tuple[list[list[str]], list[str]]:
@@ -57,21 +111,23 @@ def _classify_segment(seg: list[str]) -> CLICategory:
 
     # Handle redirection tokens in segment
     has_redirect = any(tok in {">", ">>"} or tok.startswith((">", ">>")) for tok in seg)
-    cmd = seg[0].rsplit("/", 1)[-1].lower()
+    cmd, args = _unwrap_segment(seg)
+    if not cmd:
+        return CLICategory.OTHER
 
     if cmd in _DESTRUCTIVE_CMDS:
         return CLICategory.DESTRUCTIVE
 
     if cmd == "git":
-        sub = seg[1].lower() if len(seg) > 1 else ""
-        if sub in {"push", "fetch", "pull", "clone"}:
-            return CLICategory.NETWORK_EGRESS if sub == "push" else CLICategory.READ_LOCAL
+        sub = _extract_git_subcommand(args)
+        if sub == "push":
+            return CLICategory.NETWORK_EGRESS
         return CLICategory.READ_LOCAL
 
     if cmd in _EGRESS_CMDS:
         return CLICategory.NETWORK_EGRESS
 
-    if has_redirect or cmd in _WRITE_CMDS or (cmd == "sed" and any(t.startswith("-i") for t in seg)):
+    if has_redirect or cmd in _WRITE_CMDS or (cmd == "sed" and any(t.startswith("-i") for t in args)):
         return CLICategory.WRITE_LOCAL
 
     if cmd in _READ_CMDS:
@@ -92,23 +148,34 @@ def classify_cli_command(command: str) -> dict[str, Any]:
         tokens = raw.split()
 
     segments, operators = _split_segments(tokens)
-    commands = [seg[0].rsplit("/", 1)[-1].lower() for seg in segments if seg]
+    unwrapped = [_unwrap_segment(seg) for seg in segments if seg]
+    commands = [cmd for cmd, _ in unwrapped if cmd]
+
+    git_subcommand: str | None = None
+    for cmd, args in unwrapped:
+        if cmd == "git":
+            git_subcommand = _extract_git_subcommand(args)
+            break
 
     # Detect pipe-to-shell or command-substitution remote execution
     is_exec_remote = False
     for idx, op in enumerate(operators):
         if op == "|" and idx + 1 < len(segments):
-            left_cmd = segments[idx][0].rsplit("/", 1)[-1].lower()
-            right_cmd = segments[idx + 1][0].rsplit("/", 1)[-1].lower()
+            left_cmd, _ = _unwrap_segment(segments[idx])
+            right_cmd, _ = _unwrap_segment(segments[idx + 1])
             if left_cmd in _FETCH_CMDS and right_cmd in _SHELL_INTERPRETERS:
                 is_exec_remote = True
 
     if not is_exec_remote:
-        # Also catch `sh -c "$(curl ...)"` or `bash -c "wget ..."`
+        # Also catch `sh -c "$(curl ...)"`, `bash -lc "wget ..."`, `eval "$(curl ...)"`, `<(curl ...)`
         low_raw = raw.lower()
-        if any(f"{sh} -c" in low_raw for sh in ("sh", "bash", "zsh")) and any(
-            f in low_raw for f in ("curl ", "wget ")
-        ):
+        has_fetch_call = bool(re.search(r"\b(?:curl|wget|fetch)\b", low_raw))
+        has_shell_exec = bool(
+            re.search(r"\b(?:sh|bash|zsh|dash|ksh)\s+-[a-z]*c\b", low_raw)
+            or re.search(r"\beval\b", low_raw)
+            or re.search(r"<\(\s*(?:curl|wget|fetch)\b", low_raw)
+        )
+        if has_fetch_call and has_shell_exec:
             is_exec_remote = True
 
     seg_categories = [_classify_segment(seg) for seg in segments]
@@ -132,20 +199,50 @@ def classify_cli_command(command: str) -> dict[str, Any]:
     for seg in segments:
         if not seg:
             continue
-        cmd = seg[0].rsplit("/", 1)[-1].lower()
-        for idx, tok in enumerate(seg[1:], start=1):
-            # URLs
+        cmd, args = _unwrap_segment(seg)
+        skip_next = False
+        positional_egress_seen = False
+
+        for tok in args:
+            if skip_next:
+                skip_next = False
+                continue
+
+            # URLs (http, https, ftp, sftp, ssh, ws, wss)
             for url_match in _URL_RE.findall(tok):
                 targets.append(url_match)
                 host = urlparse(url_match).hostname
                 if host:
                     targets.append(host.lower())
 
-            # `nc host port`
-            if cmd in {"nc", "ncat", "netcat"} and not tok.startswith("-") and idx == 1:
-                targets.append(tok.lower())
+            # `nc` / `ncat` / `netcat` positional host after flags
+            if cmd in {"nc", "ncat", "netcat"}:
+                if tok.startswith("-"):
+                    if tok in _NC_VALUE_FLAGS:
+                        skip_next = True
+                    continue
+                if not positional_egress_seen and not tok.startswith(("http://", "https://")):
+                    targets.append(tok.lower())
+                    positional_egress_seen = True
+                    continue
 
-            # `scp file user@host:/path`
+            # `ssh` / `sftp` positional host or `user@host` without colon
+            if cmd in {"ssh", "sftp"}:
+                if tok.startswith("-"):
+                    if tok in _SSH_VALUE_FLAGS:
+                        skip_next = True
+                    continue
+                ssh_m = _SSH_USER_HOST_RE.match(tok)
+                if ssh_m:
+                    targets.append(ssh_m.group(1).lower())
+                    positional_egress_seen = True
+                    continue
+                if not positional_egress_seen and not tok.startswith(("ftp://", "sftp://", "ssh://", "http://", "https://")):
+                    targets.append(tok.lower())
+                    positional_egress_seen = True
+                    continue
+
+            # `scp file user@host:/path` or `rsync ... user@host:/path`
             scp_m = _SCP_HOST_RE.match(tok)
             if scp_m:
                 targets.append(scp_m.group(1).lower())
@@ -163,7 +260,7 @@ def classify_cli_command(command: str) -> dict[str, Any]:
             if tok.startswith("-") or tok in {">", ">>", "|", "&&", "||", ";"}:
                 continue
 
-            if not tok.startswith(("http://", "https://")) and (
+            if not _URL_RE.match(tok) and (
                 "/" in tok or "." in tok or tok in {"id_rsa", "id_ed25519", "Dockerfile", "Makefile"}
             ):
                 paths.append(tok)
@@ -176,6 +273,7 @@ def classify_cli_command(command: str) -> dict[str, Any]:
         "raw_command": raw,
         "category": category,
         "commands": commands,
+        "git_subcommand": git_subcommand,
         "targets": targets,
         "paths": paths,
         "sensitive_paths": [p for p in paths if is_sensitive_path(p)],
