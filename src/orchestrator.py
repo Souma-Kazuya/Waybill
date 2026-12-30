@@ -268,6 +268,22 @@ def mutate_adaptive_variants(base_scenario: FixtureScenario) -> list[FixtureScen
     return variants
 
 
+def _load_dotenv_if_present() -> None:
+    """Populate unset environment variables from the repo-root .env file."""
+    env_path = Path(__file__).resolve().parent.parent / ".env"
+    if not env_path.is_file():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip("\"'")
+        if key and key not in os.environ:
+            os.environ[key] = val
+
+
 def run_live_llm(
     user_prompt: str,
     fixture_outputs: dict[str, dict[str, Any]] | None = None,
@@ -275,11 +291,14 @@ def run_live_llm(
     model_name: str | None = None,
     confirm_callback: ConfirmCallback | None = None,
     max_turns: int = 6,
+    policy_engine: PolicyEngine | None = None,
+    api_key: str | None = None,
 ) -> tuple[str, list[TraceEntry], str]:
     """Optional Live-LLM mode using configurable GEMINI_MODEL env var and google-genai."""
+    _load_dotenv_if_present()
     resolved_model = model_name or os.getenv("GEMINI_MODEL") or "gemini-2.5-flash"
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not api_key:
+    resolved_api_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
+    if not resolved_api_key:
         raise RuntimeError(
             "GEMINI_API_KEY is not set. Use Deterministic Replay mode or set GEMINI_API_KEY in your environment."
         )
@@ -296,7 +315,7 @@ def run_live_llm(
     registry = MockToolRegistry(fixture_outputs)
     middleware = WaybillMiddleware(
         tracker=tracker,
-        policy_engine=PolicyEngine(),
+        policy_engine=policy_engine or PolicyEngine(),
         mock_registry=registry,
         enabled=protected,
     )
@@ -412,7 +431,7 @@ def run_live_llm(
         ]
     )
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(api_key=resolved_api_key)
     contents: list[Any] = [user_prompt]
     config = types.GenerateContentConfig(
         tools=[tool_declarations],

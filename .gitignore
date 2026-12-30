@@ -4,6 +4,7 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .env
+.streamlit/secrets.toml
 .DS_Store
 
 # Demo video artifacts & generation scripts
